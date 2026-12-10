@@ -122,14 +122,21 @@ it("resends a hand-off that met the usage limit before anything ran once to the 
   });
 }, 180_000);
 
-it("leaves a hand-off that already said something where it failed: nothing is sent again", async () => {
-  await withHandoffFixture({ progressAfterGate: "Started reading the report", failWith: LIMIT }, async ({ api, control, dataDir, codexTurns, turns, chief, specialist }) => {
+it("continues the rest of a hand-off that already said something, and the backup sees the assignment and that reply", async () => {
+  await withHandoffFixture({ progressAfterGate: "Started reading the report", failWith: LIMIT }, async ({ api, control, dataDir, codexTurns, turns, chief, specialist, brief }) => {
     await control("send", "--bot", chief.id, "--task", chief.activeTaskId, "--text", "Ask Engineering to check the fixture report.");
     const child = await finishedHandoff(dataDir, specialist.id);
     expect(turns().filter((turn) => turn.botId === specialist.id)).toHaveLength(1);
-    expect(codexTurns()).toHaveLength(0);
-    expect(child.status).toBe("failed");
+    expect(codexTurns()).toHaveLength(1);
+    const dumped = JSON.stringify(codexTurns()[0]);
+    expect(dumped).toContain(brief);
+    expect(dumped).toContain("Started reading the report");
+    expect(dumped).toContain("Your previous turn was cut off because");
+    expect(dumped).toContain("[From");
+    expect(dumped).toContain("Brief from");
+    expect(child).toMatchObject({ status: "completed", result: BACKUP_REPLY });
     const after = (await api("GET", "/api/bots")).bots.find((bot: any) => bot.id === specialist.id);
-    expect(after.tasks.find((task: any) => task.threadId === child.threadId).modelSelection?.instanceId ?? after.modelSelection.instanceId).toBe("helper");
+    expect(after.tasks.find((task: any) => task.threadId === child.threadId).modelSelection.instanceId).toBe("codex");
+    expect(after.modelSelection.instanceId).toBe("helper");
   });
 }, 180_000);

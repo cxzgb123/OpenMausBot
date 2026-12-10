@@ -180,6 +180,8 @@ describe("quota switch", () => {
     let backups: ModelSelection[];
     let passed: SkippedBackup[];
     let flags: { limit?: "engine" | "model" | "credits"; limitResetsAt?: number } | undefined;
+    let continueRemainder: ReturnType<typeof vi.fn>;
+    let noteContinued: ReturnType<typeof vi.fn>;
     const CODEX = { instanceId: "codex", model: "codex-default" }, KIMI = { instanceId: "kimi", model: "kimi-default" };
     beforeEach(() => {
       told = [];
@@ -187,12 +189,17 @@ describe("quota switch", () => {
       backups = [CODEX, KIMI];
       passed = [];
       flags = undefined;
+      continueRemainder = vi.fn(async () => undefined);
+      noteContinued = vi.fn();
       deps.turnStops = { failureCause: () => cause, read: () => (flags ? { flags } : undefined) };
-      deps.takeover = {
+      const takeover: QuotaSwitchDeps["takeover"] & { continueRemainder: typeof continueRemainder; noteContinued: typeof noteContinued } = {
         weighBackups: () => ({ backups, skipped: [] }), passedOver: (_bot, _from, _scope, left) => { passed.push(...left); },
         tell: (who, from, facts) => { told.push({ botId: who.id, from, facts }); return null; },
         moved: (_botId, threadId, from, to, resetsAt) => { moves.push({ threadId, from, to, ...(resetsAt ? { resetsAt } : {}) }); },
+        continueRemainder,
+        noteContinued,
       };
+      deps.takeover = takeover;
       quota = createQuotaSwitch(deps);
     });
     /** The person's request that the AI's usage limit refused. */
@@ -212,6 +219,7 @@ describe("quota switch", () => {
       expect(thread().modelSelection).toEqual(CODEX);
       expect(store.bot(bot.id)!.modelSelection, "the bot's own model and its other conversations stay").toEqual(defaultSelection());
       expect(resend).toHaveBeenCalledTimes(1);
+      expect(noteContinued, "a resend that started is the one continuation, so the same-engine wait stays off").toHaveBeenCalledTimes(1);
       const [, , message, replyTo, spoken] = resend.mock.calls[0]!;
       expect(message).toMatchObject({ id: messageId, text: "how's the weather", dataContext: { cardId: "sales" } });
       expect(replyTo).toMatchObject({ id: quoted });
@@ -287,18 +295,97 @@ describe("quota switch", () => {
       expect(resend).toHaveBeenCalledTimes(1);
     });
 
-    it("moves a request whose turn had already run something to the backup without sending it again", async () => {
+    it("continues the rest once when the turn had already run something, and does not send the person's line again", async () => {
       for (const ran of ["tool", "reply"] as const) {
+        continueRemainder.mockClear();
         const turn = begin(bot.threadId, { messageId: said(`file the ticket (${ran})`) });
-        if (ran === "tool") store.appendMessage(bot.threadId, { role: "bot", kind: "activity", turnId: turn.event.turnId, tool: { name: "create_ticket", itemId: "call-1", ok: true } });
+        if (ran === "tool") store.appendMessage(bot.threadId, { role: "bot", kind: "activity", turnId: turn.event.turnId, tool: { name: "Bash", itemId: "call-1", ok: true, input: "git commit -m ticket" } });
         else store.appendMessage(bot.threadId, { role: "bot", kind: "text", turnId: turn.event.turnId, text: "Filed it as T-42." });
         coordinator.endTurn(turn.id, { ok: false, text: QUOTA });
         expect(await ranOut(turn)).toBeNull();
         expect(thread().modelSelection, ran).toEqual(CODEX);
         expect(resend, ran).not.toHaveBeenCalled();
-        expect(notices().at(-1), ran).toEqual({ name: "notice: switched to Codex. Part of your request had already run, so it was not sent again. Send what is still to do.", nameCode: "chat.notice.backupAlreadyRan", nameParams: { name: "Codex" }, ok: false });
+        expect(continueRemainder, ran).toHaveBeenCalledTimes(1);
+        expect(noteContinued, ran).toHaveBeenCalledTimes(1);
+        const text = String(continueRemainder.mock.calls[0]![2]);
+        expect(text, ran).toContain("Your previous turn was cut off because Claude");
+        if (ran === "tool") expect(text, ran).toContain("git commit");
+        expect(notices().at(-1), ran).toEqual({ name: "notice: continuing the rest on Codex after hitting the usage limit", nameCode: "chat.notice.backupContinuingLimit", nameParams: { name: "Codex", engine: "Claude" }, ok: true });
         store.switchTaskModel(bot.id, bot.threadId, defaultSelection(), false, false);
+        noteContinued.mockClear();
       }
+    });
+
+    it("does not mark a remainder as started when that start throws, and still continues one that a sign-out cut off", async () => {
+      continueRemainder.mockRejectedValueOnce(new Error("thread_busy"));
+      const broken = begin(bot.threadId, { messageId: said("half then throw") });
+      store.appendMessage(bot.threadId, { role: "bot", kind: "text", turnId: broken.event.turnId, text: "Filed it as T-42." });
+      coordinator.endTurn(broken.id, { ok: false, text: QUOTA });
+      expect(await ranOut(broken)).toBeNull();
+      expect(continueRemainder).toHaveBeenCalledTimes(1);
+      expect(noteContinued).not.toHaveBeenCalled();
+      expect(notices().at(-1)?.name).toContain("could not continue on Codex");
+      store.switchTaskModel(bot.id, bot.threadId, defaultSelection(), false, false);
+      continueRemainder.mockReset();
+      continueRemainder.mockResolvedValue(undefined);
+
+      const turn = begin(bot.threadId, { messageId: said("signed out after a reply") });
+      store.appendMessage(bot.threadId, { role: "bot", kind: "text", turnId: turn.event.turnId, text: "Filed it as T-42." });
+      coordinator.endTurn(turn.id, { ok: false, text: "Not logged in · Please run /login" });
+      cause = "Not logged in · Please run /login";
+      expect(await quota.turnFailed(thread(), { ...turn.event, stopReason: "auth_required" }, false)).toBeNull();
+      expect(resend).not.toHaveBeenCalled();
+      expect(continueRemainder).toHaveBeenCalledTimes(1);
+      expect(String(continueRemainder.mock.calls[0]![2])).toContain("Your previous turn was cut off because Claude");
+      expect(noteContinued).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not continue a remainder line, a busy thread, a stopped request, a newer message, or an open card", async () => {
+      const remainderId = said("Your previous turn was cut off because Claude's usage limit or sign-out stopped you before you finished.", { automated: true });
+      const again = begin(bot.threadId, { messageId: remainderId });
+      store.appendMessage(bot.threadId, { role: "bot", kind: "text", turnId: again.event.turnId, text: "Still going." });
+      coordinator.endTurn(again.id, { ok: false, text: QUOTA });
+      expect(await ranOut(again)).toBeNull();
+      expect(continueRemainder).not.toHaveBeenCalled();
+      expect(resend).not.toHaveBeenCalled();
+
+      store.setTaskActivity(bot.id, bot.threadId, "working");
+      const busy = begin(bot.threadId, { messageId: said("while busy") });
+      store.appendMessage(bot.threadId, { role: "bot", kind: "text", turnId: busy.event.turnId, text: "Half." });
+      coordinator.endTurn(busy.id, { ok: false, text: QUOTA });
+      expect(await ranOut(busy)).toBeNull();
+      expect(continueRemainder).not.toHaveBeenCalled();
+      store.setTaskActivity(bot.id, bot.threadId, "idle");
+      store.switchTaskModel(bot.id, bot.threadId, defaultSelection(), false, false);
+
+      const stopped = begin(bot.threadId, { messageId: said("stop me") });
+      store.appendMessage(bot.threadId, { role: "bot", kind: "text", turnId: stopped.event.turnId, text: "Half." });
+      coordinator.endTurn(stopped.id, { ok: false, text: QUOTA });
+      let settleStopped = () => {};
+      const stopping = ranOut(stopped, QUOTA, false, thread(), new Promise<void>((resolve) => { settleStopped = resolve; }));
+      await new Promise((resolve) => setImmediate(resolve));
+      requests.get(bot.threadId)!.stopped = true;
+      settleStopped();
+      expect(await stopping).toBeNull();
+      expect(continueRemainder).not.toHaveBeenCalled();
+
+      const replaced = begin(bot.threadId, { messageId: said("first") });
+      store.appendMessage(bot.threadId, { role: "bot", kind: "text", turnId: replaced.event.turnId, text: "Half." });
+      coordinator.endTurn(replaced.id, { ok: false, text: QUOTA });
+      let settleReplaced = () => {};
+      const replacing = ranOut(replaced, QUOTA, false, thread(), new Promise<void>((resolve) => { settleReplaced = resolve; }));
+      await new Promise((resolve) => setImmediate(resolve));
+      begin(bot.threadId, { messageId: said("newer") });
+      settleReplaced();
+      expect(await replacing).toBeNull();
+      expect(continueRemainder).not.toHaveBeenCalled();
+
+      const carded = begin(bot.threadId, { messageId: said("with a card") });
+      store.appendMessage(bot.threadId, { role: "bot", kind: "text", turnId: carded.event.turnId, text: "Half." });
+      await fails(carded);
+      expect(await ranOut(carded)).toBeNull();
+      expect(continueRemainder).not.toHaveBeenCalled();
+      expect(resend).not.toHaveBeenCalled();
     });
 
     it("sends a request again when the only row before the refusal is a summary of the conversation's earlier context", async () => {
@@ -477,6 +564,7 @@ describe("quota switch", () => {
       expect(resend).not.toHaveBeenCalled();
       expect(notices().filter((tool) => tool.name.startsWith("notice:")), "what it already ran is the runtime's to resume, not the person's to send again")
         .toEqual([{ name: "notice: switched to Codex. Your request is still under way here and continues on Codex.", nameCode: "chat.notice.backupRequestUnderWay", nameParams: { name: "Codex" }, ok: true }]);
+      expect(noteContinued).toHaveBeenCalledTimes(1);
     });
 
     describe("an AI that is signed out", () => {

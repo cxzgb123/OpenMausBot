@@ -34,6 +34,21 @@ export function continueInstructions(title: string, engine: string): string {
     "what is already done. Then say in a sentence or two what you finished.";
 }
 
+const REMAINDER_PREFIX = "Your previous turn was cut off because ";
+
+/** What a backup is told when a turn already did some of the work: finish the rest, and do not repeat outward actions. */
+export function remainderInstructions(engine: string, outward: readonly string[] = []): string {
+  const done = outward.length ? ` Already done, do not repeat: ${outward.join(", ")}.` : "";
+  return `${REMAINDER_PREFIX}${engine}'s usage limit or sign-out stopped you before you finished. ` +
+    "Read the conversation, pick up exactly where you left off and finish the work; do not redo what is already done." +
+    done + " Then say in a sentence or two what you finished.";
+}
+
+/** The one automatic remainder line. A later limit must not send it again as the person's message. */
+export function isRemainderLine(text: string | undefined): boolean {
+  return Boolean(text?.startsWith(REMAINDER_PREFIX));
+}
+
 function waitingIn(routines: readonly Routine[], botId: string, threadId: string, engine?: string): Routine | undefined {
   return routines.find((routine) => routine.enabled && routine.botId === botId && routine.sourceThreadId === threadId &&
     routine.schedule.type === "limit_reset" && routine.schedule.repeat === "once" && (engine === undefined || routine.schedule.engine === engine));

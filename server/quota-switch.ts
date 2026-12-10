@@ -13,8 +13,9 @@ import { classifyError } from "./drivers/retry.ts";
 import { PROBE_TIMEOUT_MS } from "./engine-install.ts";
 import { spokenLineFields } from "./live-call-record.ts";
 import type { WorkOrigin } from "./peer-provenance.ts";
+import { isRemainderLine, remainderInstructions } from "./routes/limit-resets.ts";
 import type { BotRecord, Message, Store, TaskRecord } from "./store.ts";
-import { nothingRan, type TurnStops } from "./turn-outcome.ts";
+import { nothingRan, outwardActions, type TurnStops } from "./turn-outcome.ts";
 import { signedOutStop, type BackupSkip, type LimitTakeover, type SkippedBackup, type TakeoverScope } from "./host/limit-takeover.ts";
 
 export interface QuotaSwitchEngine {
@@ -95,11 +96,18 @@ export function ownRequest(request: QuotaRequest | undefined, turnId: string | u
   return !internal && Boolean(request) && !request!.stopped && request!.origin?.kind === "user" && (!request!.turnId || !turnId || request!.turnId === turnId);
 }
 
-/** A line a bot delivered (peerAsk) is never resent in the person's name. */
+/** A line a bot delivered (peerAsk), or the one remainder continuation, is never resent in the person's name. */
 function resendable(store: Store, threadId: string, messageId: string | undefined): Message | undefined {
   if (!messageId) return undefined;
   const message = store.activePath(threadId).find((candidate) => candidate.id === messageId);
+  if (message?.automated && isRemainderLine(message.text)) return undefined;
   return message?.role === "user" && message.kind === "text" && message.text && !message.peerAsk ? message : undefined;
+}
+
+/** Hung on the takeover object by index.ts. The host file passes that object through and is not edited for these. */
+interface RemainderHooks {
+  noteContinued?(threadId: string): void;
+  continueRemainder?(botId: string, threadId: string, text: string): Promise<unknown>;
 }
 
 export function createQuotaSwitch(deps: QuotaSwitchDeps): QuotaSwitch {
@@ -195,9 +203,25 @@ export function createQuotaSwitch(deps: QuotaSwitchDeps): QuotaSwitch {
     const why = scope === "signed-out" ? `while ${nameOf(current)} is signed out` : "after hitting the usage limit";
     const held = heldBy(botId, threadId, rootOf(threadId, request)) ?? (build.ran ? "ran" : null);
     const original = held ? undefined : resendable(store, threadId, request.messageId);
-    if (held === "ran") notice(threadId, `switched to ${name}. Part of your request had already run, so it was not sent again. Send what is still to do.`, false, false, { key: "chat.notice.backupAlreadyRan", params: { name } });
-    else if (held === "card") notice(threadId, `switched to ${name}. Your request waits on a card above and continues on ${name} once you act on it.`, true, false, { key: "chat.notice.backupCardWaiting", params: { name } });
-    else if (held === "runtime") notice(threadId, `switched to ${name}. Your request is still under way here and continues on ${name}.`, true, false, { key: "chat.notice.backupRequestUnderWay", params: { name } });
+    const hooks = deps.takeover as (QuotaSwitchDeps["takeover"] & RemainderHooks) | undefined;
+    // Only a continuation that actually started suppresses the same-engine reset wait. A throw leaves that wait in place.
+    const markContinued = () => hooks?.noteContinued?.(threadId);
+    if (held === "ran") {
+      if (hooks?.continueRemainder) {
+        const path = store.activePath(threadId);
+        const askedAt = path.findIndex((message) => message.id === request.messageId);
+        const outward = outwardActions(askedAt >= 0 ? path.slice(askedAt + 1) : []);
+        notice(threadId, `continuing the rest on ${name} ${why}`, true, false, { key: scope === "signed-out" ? "chat.notice.backupContinuingSignedOut" : "chat.notice.backupContinuingLimit", params: { name, engine: nameOf(current) } });
+        try {
+          await hooks.continueRemainder(botId, threadId, remainderInstructions(nameOf(current), outward));
+          markContinued();
+        } catch (error) {
+          if (store.taskByThread(botId, threadId)) notice(threadId, `could not continue on ${name}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`, false, false, { key: "chat.notice.backupCouldNotContinue", params: { name, error: (error instanceof Error ? error.message : String(error)).slice(0, 200) } });
+        }
+      } else notice(threadId, `switched to ${name}. Part of your request had already run, so it was not sent again. Send what is still to do.`, false, false, { key: "chat.notice.backupAlreadyRan", params: { name } });
+    }
+    else if (held === "card") { notice(threadId, `switched to ${name}. Your request waits on a card above and continues on ${name} once you act on it.`, true, false, { key: "chat.notice.backupCardWaiting", params: { name } }); markContinued(); }
+    else if (held === "runtime") { notice(threadId, `switched to ${name}. Your request is still under way here and continues on ${name}.`, true, false, { key: "chat.notice.backupRequestUnderWay", params: { name } }); markContinued(); }
     else if (held === "busy") notice(threadId, `switched to ${name}. This conversation is working, so your message was not sent again.`, true, false, { key: "chat.notice.backupConversationBusy", params: { name } });
     else if (held === "question") {
       notice(threadId, `switched to ${name}. A teammate's question is waiting for your answer in this conversation, so your message was not sent again. Answer it, then send your message again.`, false, false, { key: "chat.notice.backupQuestionWaiting", params: { name } });
@@ -207,6 +231,7 @@ export function createQuotaSwitch(deps: QuotaSwitchDeps): QuotaSwitch {
       notice(threadId, `continuing on ${name} ${why}`, true, false, { key: scope === "signed-out" ? "chat.notice.backupContinuingSignedOut" : "chat.notice.backupContinuingLimit", params: { name, engine: nameOf(current) } });
       try {
         await deps.resend(botId, threadId, original, original.replyToId ? store.messagesFor(threadId).find((message) => message.id === original.replyToId) : undefined, spokenLineFields(original.via, original.callId));
+        markContinued();
       } catch (error) {
         if (store.taskByThread(botId, threadId)) notice(threadId, `could not continue on ${name}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`, false, false, { key: "chat.notice.backupCouldNotContinue", params: { name, error: (error instanceof Error ? error.message : String(error)).slice(0, 200) } });
       }
@@ -243,8 +268,10 @@ export function createQuotaSwitch(deps: QuotaSwitchDeps): QuotaSwitch {
         if (scope !== "signed-out") deps.takeover?.tell(thread, from, { ...(resetsAt ? { resetsAt } : {}), scope, ...(backup ? { backup } : {}) });
       };
       const own = ownRequest(request, event.turnId, internal);
-      const relayed = request?.messageId && store.messagesFor(threadId).find((message) => message.id === request.messageId)?.peerAsk;
-      if (!own || !request || relayed || !enabled() || openCard(threadId)) {
+      const askedLine = request?.messageId ? store.messagesFor(threadId).find((message) => message.id === request.messageId) : undefined;
+      const relayed = Boolean(askedLine?.peerAsk);
+      const continuation = Boolean(askedLine?.automated && isRemainderLine(askedLine.text));
+      if (!own || !request || relayed || continuation || !enabled() || openCard(threadId)) {
         deps.takeover?.passedOver(thread, from, scope, skipped);
         tell(backups[0]);
         return null;

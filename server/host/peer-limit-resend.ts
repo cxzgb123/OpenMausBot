@@ -5,8 +5,9 @@ import type { ProviderRegistry } from "../harness/registry.ts";
 import type { hostedModelPolicy } from "../hosted-models.ts";
 import { limitBackupAllowed } from "../limit-failover.ts";
 import { turnLimitScope, type QuotaSwitchDeps, type SettledTurn } from "../quota-switch.ts";
+import { remainderInstructions } from "../routes/limit-resets.ts";
 import type { BotRecord, Message, Store } from "../store.ts";
-import { nothingRan, type TurnStops } from "../turn-outcome.ts";
+import { nothingRan, outwardActions, type TurnStops } from "../turn-outcome.ts";
 import type { LimitTakeover, TakeoverScope } from "./limit-takeover.ts";
 
 /** The start options a bot-to-bot turn keeps when it is resent: all of them, so it never gains authority. */
@@ -24,6 +25,10 @@ export interface PeerTurnOpts<Outcome> {
   compactOnly?: boolean;
   /** This bot-to-bot turn is already the one resend on the backup AI. */
   peerLimitResent?: boolean;
+  /** This turn is the one remainder continuation after a limit or sign-out cut a turn that had already started. */
+  limitContinuation?: boolean;
+  /** Set on that peer remainder so track() does not continue it again. */
+  partialLimitContinued?: boolean;
 }
 
 /** A bot-to-bot turn (a relayed ask or a teammate's assignment) that may go to the bot's backup AI once. */
@@ -40,7 +45,9 @@ export interface PeerTurn<Opts> {
 }
 
 export interface Claimed<Opts, Outcome> extends PeerTurn<Opts> {
-  scope: Exclude<TakeoverScope, "signed-out">;
+  scope: TakeoverScope;
+  /** The turn had already done something: continue the rest once, instead of resending the original ask. */
+  partial?: boolean;
   /** The failed attempt's outcome, reported when the resend cannot run. */
   held?: Outcome;
   turnId?: string;
@@ -103,7 +110,7 @@ export function createPeerLimitResend<Opts extends PeerTurnOpts<Outcome>, Outcom
   /** At a turn's start: follows a relayed ask or a teammate's assignment, never the person's own, a routine's or a guest's. */
   function track(turn: Omit<PeerTurn<Opts>, "since">): void {
     const { opts } = turn;
-    if (opts.peerLimitResent || opts.computerSelectionContinuation || opts.goalRunId || opts.automationSource || opts.compactOnly
+    if (opts.peerLimitResent || opts.partialLimitContinued || opts.limitContinuation || opts.computerSelectionContinuation || opts.goalRunId || opts.automationSource || opts.compactOnly
       || opts.coordination?.resumed || deps.guest(turn.threadId)) return;
     if (opts.coordination ? !deps.handedOff(opts.coordination.id) : opts.cardContinuation || !(opts.peerAsk ?? turn.userMessage.peerAsk)) return;
     running.set(turn.threadId, { ...turn, since: Date.now() });
@@ -118,7 +125,7 @@ export function createPeerLimitResend<Opts extends PeerTurnOpts<Outcome>, Outcom
     return backups.find(candidate => {
       const target = registry.get(candidate.instanceId);
       return target?.enabled && (candidate.instanceId !== from.instanceId || candidate.model !== from.model)
-        && (candidate.instanceId === from.instanceId ? scope !== "engine" : !instance || limitBackupAllowed(instance, target, deps.providerConfigs()[candidate.instanceId], deps.providerConfigs()[from.instanceId]));
+        && (candidate.instanceId === from.instanceId ? scope !== "engine" && scope !== "signed-out" : !instance || limitBackupAllowed(instance, target, deps.providerConfigs()[candidate.instanceId], deps.providerConfigs()[from.instanceId]));
     });
   }
 
@@ -143,9 +150,18 @@ export function createPeerLimitResend<Opts extends PeerTurnOpts<Outcome>, Outcom
     // Held only where the bot's own turn end resends it or reports the failure (never a room's thread).
     const stop = event.ok || capped || !store.botByThread(event.threadId) || !deps.quotaSwitchEnabled() ? undefined : deps.turnStops.read(event.threadId, event.turnId);
     const scope = stop && turnLimitScope(event, stop.flags, deps.turnStops.failureCause(event));
-    if (!scope || scope === "signed-out") return;
-    if (!nothingRan(store.activePath(event.threadId), turn.since, event.turnId, stop?.error)) return partlyRanNote(turn.botId, event.threadId, scope);
-    claimed.set(event.threadId, { ...turn, scope, turnId: event.turnId, stopError: stop?.error });
+    if (!scope) return;
+    const ranSomething = !nothingRan(store.activePath(event.threadId), turn.since, event.turnId, stop?.error);
+    // A sign-out before anything ran stays un-resent. After something ran, a limit or a sign-out continues the rest once.
+    if (!ranSomething) {
+      if (scope === "signed-out") return;
+      claimed.set(event.threadId, { ...turn, scope, turnId: event.turnId, stopError: stop?.error });
+      if (settled) setImmediate(() => resend(event.threadId));
+      return;
+    }
+    const current = store.projectBotForTask(turn.botId, event.threadId);
+    if (!current || !nextBackup(current, scope, false)) return partlyRanNote(turn.botId, event.threadId, scope);
+    claimed.set(event.threadId, { ...turn, scope, partial: true, turnId: event.turnId, stopError: stop?.error });
     // The thread settled before the dispatch named this turn: resend now, once its hand-off has held the outcome.
     if (settled) setImmediate(() => resend(event.threadId));
   }
@@ -196,8 +212,9 @@ export function createPeerLimitResend<Opts extends PeerTurnOpts<Outcome>, Outcom
       const current = store.projectBotForTask(turn.botId, threadId);
       if (!current || deps.generation(threadId) !== turn.generation || deps.blocked(turn.botId, threadId)
         || (turn.latestUser && store.activePath(threadId).findLast(m => m.role === "user" && m.kind === "text")?.id !== turn.latestUser)
-        // A file the turn made lands after its end was judged: anything it left by now still means no resend.
-        || !nothingRan(store.activePath(threadId), turn.since, turn.turnId, turn.stopError)) return giveUp();
+        // A file the turn made lands after its end was judged: anything it left by now still means no full resend.
+        // A remainder continuation already judged that work and must still run.
+        || (!turn.partial && !nothingRan(store.activePath(threadId), turn.since, turn.turnId, turn.stopError))) return giveUp();
       const from = current.modelSelection, instance = registry.get(from.instanceId), backup = nextBackup(current, turn.scope, true);
       if (!backup) return giveUp();
       const checked = deps.checkedTaskModelSwitch(current, backup, false, false, true);
@@ -216,7 +233,22 @@ export function createPeerLimitResend<Opts extends PeerTurnOpts<Outcome>, Outcom
       }
       for (const tool of deps.takeover().carriedOn(current, threadId, from, checked.selection, { scope: turn.scope })) store.appendMessage(threadId, { role: "bot", kind: "activity", tool });
       deps.release(turn.generation);
-      void deps.startTurn(turn.botId, turn.text, { ...turn.opts, threadId, userMessage: turn.userMessage, editedMessageId: undefined, peerLimitResent: true }).catch(error => {
+      const rows = store.activePath(threadId).filter((message) => message.at >= turn.since && (!turn.turnId || !message.turnId || message.turnId === turn.turnId));
+      const prior = rows.flatMap((message) => {
+        if (message.role !== "bot") return [];
+        if (message.kind === "text" && message.text) return [message.text];
+        if (message.kind === "activity" && message.tool?.name && message.tool.ok !== false) return [message.tool.name];
+        return [];
+      });
+      // The stored room request is only "@Bot <brief>". `turn.text` is the uncut envelope the first turn was given
+      // (brief, Done when, authority). cardContinuation never persisted it, and a later transcript skip drops the room row.
+      const text = turn.partial
+        ? `${remainderInstructions(instance?.displayName ?? from.instanceId, outwardActions(rows))}\n\nThe assignment you were given, unchanged:\n${turn.text}${prior.length ? `\n\nAlready in the conversation before the cutoff:\n${prior.join("\n")}` : ""}`
+        : turn.text;
+      const continued: Opts = turn.partial
+        ? { ...turn.opts, threadId, userMessage: undefined, editedMessageId: undefined, partialLimitContinued: true, limitContinuation: true }
+        : { ...turn.opts, threadId, userMessage: turn.userMessage, editedMessageId: undefined, peerLimitResent: true };
+      void deps.startTurn(turn.botId, text, continued).catch(error => {
         const detail = error instanceof Error ? error.message : String(error), why = `Could not resend this to the backup AI: ${detail}`;
         (turn.opts.coordination?.settle ?? turn.opts.onSettled)?.({ ok: false, text: turn.held ? `${turn.held.text} ${why}` : why } as Outcome);
         if (store.taskByThread(turn.botId, threadId)) store.appendMessage(threadId, { role: "bot", kind: "activity", tool: { name: deps.failedLine(threadId, detail), ok: false } });

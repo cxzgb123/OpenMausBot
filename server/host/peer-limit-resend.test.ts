@@ -102,6 +102,7 @@ describe("peer limit resend", () => {
       [{ coordination: { id: "root" } }, person, false],
       [{ ...peerOpts, automationSource: { kind: "routine" } }, ask, false],
       [{ ...peerOpts, peerLimitResent: true }, ask, false],
+      [{ ...peerOpts, partialLimitContinued: true, limitContinuation: true }, ask, false],
       [{ coordination: { id: "child", resumed: true } }, ask, false],
     ];
     for (const [opts, userMessage, tracked] of cases) {
@@ -116,10 +117,10 @@ describe("peer limit resend", () => {
     expect(guest.resend.hold("gen-1", { ok: false, text: "limit" })).toBe(false);
   });
 
-  it("never resends after a tool call or a reply, or for a sign-out or any other failure", () => {
+  it("never resends a sign-out that ran nothing, or any failure that is not a limit", () => {
     const signedOut = { turnStops: { read: () => ({ error: "Not signed in" }), failureCause: () => "Not signed in" } } as never;
     const otherFailure = { turnStops: { read: () => ({ error: "Something broke" }), failureCause: () => "Something broke" } } as never;
-    for (const [rows, overrides, stopReason] of [[[ask, toolCall, failure], {}, "error"], [[ask, reply, failure], {}, "error"], [[ask, failure], signedOut, "auth_required"], [[ask, failure], otherFailure, "error"]] as const) {
+    for (const [rows, overrides, stopReason] of [[[ask, failure], signedOut, "auth_required"], [[ask, failure], otherFailure, "error"], [[ask, toolCall, failure], otherFailure, "error"]] as const) {
       const { resend, startTurn, failed } = fixture([...rows], overrides, stopReason);
       resend.track({ generation: "gen-1", botId: "helper", threadId: "t1", text: "x", opts: peerOpts, userMessage: ask });
       resend.ended(failed, "gen-1", false);
@@ -129,27 +130,60 @@ describe("peer limit resend", () => {
     }
   });
 
-  it("tells the asker plainly when the limit came after the turn had started: no resend, who takes the next work, send again what is left", () => {
-    const handOff: Opts = { coordination: { id: "child" } };
-    const started = fixture([ask, toolCall, failure]);
-    started.resend.track({ generation: "gen-1", botId: "helper", threadId: "t1", text: "x", opts: handOff, userMessage: ask });
-    const note = started.resend.ended(started.failed, "gen-1", false);
-    expect(note).toContain("hit its AI usage limit partway through this work");
-    expect(note).toContain("Its backup AI, codex (gpt), takes its next work.");
-    expect(note).toContain("send again only what is left");
-    expect(started.resend.hold("gen-1", { ok: false, text: "limit" })).toBe(false);
-    expect(started.resend.resend("t1")).toBe(false);
-    expect(started.startTurn).not.toHaveBeenCalled();
+  it("continues the rest once after a tool call, a reply, or a sign-out that already ran, and keeps the ask", async () => {
+    const handOff: Opts = { coordination: { id: "child" }, peerAsk: ask.peerAsk, origin: { kind: "outside" } };
+    const signedOut = { turnStops: { read: () => ({ error: "Not signed in", flags: { limit: undefined } }), failureCause: () => "Not signed in" } } as never;
+    const cases = [
+      fixture([ask, toolCall, failure]),
+      fixture([ask, reply, failure]),
+      fixture([ask, toolCall, failure], signedOut, "auth_required"),
+    ];
+    for (const started of cases) {
+      started.resend.track({ generation: "gen-1", botId: "helper", threadId: "t1", text: "x", opts: handOff, userMessage: ask, latestUser: "ask-1" });
+      expect(started.resend.ended(started.failed, "gen-1", false)).toBeUndefined();
+      expect(started.resend.hold("gen-1", { ok: false, text: "limit" })).toBe(true);
+      expect(started.resend.resend("t1")).toBe(true);
+      await flush();
+      expect(started.startTurn).toHaveBeenCalledTimes(1);
+      const [, text, opts] = started.startTurn.mock.calls[0]!;
+      expect(text).toContain("Your previous turn was cut off because");
+      expect(text).toContain("The assignment you were given, unchanged:\nx");
+      expect(String(text)).toMatch(/Half done|Bash/);
+      expect(opts.peerAsk).toBe(ask.peerAsk);
+      expect(opts.origin).toEqual({ kind: "outside" });
+      expect(opts.coordination).toMatchObject({ id: "child" });
+      expect(opts.partialLimitContinued).toBe(true);
+      expect(opts.limitContinuation).toBe(true);
+      expect(opts.userMessage).toBeUndefined();
+      expect(opts.peerLimitResent).toBeUndefined();
+      started.resend.track({ generation: "gen-2", botId: "helper", threadId: "t1", text: String(text), opts, userMessage: ask });
+      started.newGeneration();
+      started.resend.ended(started.failed, "gen-2", false);
+      expect(started.resend.hold("gen-2", { ok: false, text: "limit" })).toBe(false);
+      expect(started.startTurn).toHaveBeenCalledTimes(1);
+    }
 
     const none = fixture([ask, reply, failure], { takeover: () => ({ weighBackups: () => ({ backups: [], skipped: [] }), passedOver: () => {}, carriedOn: () => [] }) } as never);
     none.resend.track({ generation: "gen-1", botId: "helper", threadId: "t1", text: "x", opts: handOff, userMessage: ask });
-    expect(none.resend.ended(none.failed, "gen-1", false)).toContain("It can take new work once its limit resets or a backup AI is set for it.");
+    const note = none.resend.ended(none.failed, "gen-1", false);
+    expect(note).toContain("hit its AI usage limit partway through this work");
+    expect(note).toContain("It can take new work once its limit resets or a backup AI is set for it.");
+    expect(none.resend.hold("gen-1", { ok: false, text: "limit" })).toBe(false);
+    expect(none.startTurn).not.toHaveBeenCalled();
 
-    // Its end came before the dispatch named the turn: the bind gives the same note.
-    const early = fixture([ask, toolCall, failure]);
-    early.resend.track({ generation: "gen-1", botId: "helper", threadId: "t1", text: "x", opts: handOff, userMessage: ask });
-    early.resend.endedUnbound(early.failed, false);
-    expect(early.resend.bound("t1", "turn-1", "gen-1")).toBe(note);
+    const same = fixture([ask, toolCall, failure], { takeover: () => ({ weighBackups: () => ({ backups: [{ instanceId: "claude", model: "sonnet" }], skipped: [] }), passedOver: () => {}, carriedOn: () => [] }) } as never);
+    same.resend.track({ generation: "gen-1", botId: "helper", threadId: "t1", text: "x", opts: handOff, userMessage: ask });
+    expect(same.resend.ended(same.failed, "gen-1", false)).toContain("was not sent again automatically");
+    expect(same.startTurn).not.toHaveBeenCalled();
+
+    const blocked = fixture([ask, reply, failure], { blocked: () => true });
+    blocked.resend.track({ generation: "gen-1", botId: "helper", threadId: "t1", text: "x", opts: handOff, userMessage: ask, latestUser: "ask-1" });
+    blocked.resend.ended(blocked.failed, "gen-1", false);
+    blocked.resend.hold("gen-1", { ok: false, text: "limit" });
+    expect(blocked.resend.resend("t1")).toBe(true);
+    await flush();
+    expect(blocked.startTurn).not.toHaveBeenCalled();
+    expect(blocked.settle).toHaveBeenCalled();
 
     expect(withLimitNote({ ok: false, text: "Stopped: limit" }, note)).toEqual({ ok: false, text: `Stopped: limit\n\n${note}` });
     const plain = { ok: false, text: "Stopped" };
